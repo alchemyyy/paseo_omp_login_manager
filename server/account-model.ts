@@ -174,6 +174,13 @@ export function buildAccounts(
   return accounts;
 }
 
+/** Identity fields omp stores for an OAuth credential; the plugin's account key is built from them */
+export interface CredentialIdentity {
+  email?: string;
+  accountId?: string;
+  orgId?: string;
+}
+
 /** A stored omp OAuth account that `/session pin` can select */
 export interface PinnableCredential {
   /** Same key as the account's sidebar row */
@@ -181,6 +188,8 @@ export interface PinnableCredential {
   provider: string;
   /** omp's label for the credential, which `/session pin <label>` matches exactly */
   selector: string;
+  /** Matches the credential in omp's own account list (the account-pin extension) */
+  identity: CredentialIdentity;
 }
 
 /** OAuth credentials `/session pin` can name; API keys and label-less rows cannot be pinned by name */
@@ -190,7 +199,13 @@ export function buildPinnableCredentials(credentials: readonly ExportedCredentia
     if (credential.type !== "oauth") continue;
     const selector = ompLogoutLabel(credential);
     if (selector === null) continue;
-    pinnable.push({ key: `omp|${provider}|${identityKey(credential)}`, provider, selector });
+    const { email, accountId, orgId } = credential;
+    pinnable.push({
+      key: `omp|${provider}|${identityKey(credential)}`,
+      provider,
+      selector,
+      identity: { email, accountId, orgId },
+    });
   }
   return pinnable;
 }

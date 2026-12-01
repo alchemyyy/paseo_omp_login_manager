@@ -109,6 +109,9 @@ export const PinnableAccountSchema = z.object({
 });
 export type PinnableAccount = z.infer<typeof PinnableAccountSchema>;
 
+/** Draft scope of the new-workspace screen, which has no workspace yet; workspace ids start with `wks_` */
+export const NEW_WORKSPACE_DRAFT = "new-workspace";
+
 export const listAccountPinsRpc = defineRpc({
   name: "pins.list",
   input: z.object({}),
@@ -117,6 +120,8 @@ export const listAccountPinsRpc = defineRpc({
     accounts: z.array(PinnableAccountSchema),
     /** Agent id → provider → account key, for pins made through the plugin */
     pins: z.record(z.string(), z.record(z.string(), z.string())),
+    /** Draft scope (workspace id or NEW_WORKSPACE_DRAFT) → account key the next omp agent created there starts on */
+    drafts: z.record(z.string(), z.string()),
   }),
 });
 
@@ -125,6 +130,13 @@ export const pinAccountRpc = defineRpc({
   input: z.object({ agentId: z.string().min(1), accountKey: z.string().min(1) }),
   /** omp's confirmation, such as `Pinned a@example.com to this session for Anthropic.` */
   output: z.object({ message: z.string() }),
+});
+
+/** Chooses the account for a composer draft's agent before it exists; a null key returns the draft to Auto */
+export const pinDraftAccountRpc = defineRpc({
+  name: "pins.draft",
+  input: z.object({ scope: z.string().min(1), accountKey: z.string().min(1).nullable() }),
+  output: z.object({}),
 });
 
 /** The omp credential provider of an omp agent's `provider/model` id, or null when it has none */

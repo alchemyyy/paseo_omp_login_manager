@@ -1,15 +1,24 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginButtonIconProps, PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type ComponentType, type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, type TextStyle, View } from "react-native";
-import { listAccountPinsRpc, modelProvider, type PinnableAccount, pinAccountRpc } from "../shared/contracts";
+import {
+  listAccountPinsRpc,
+  modelProvider,
+  NEW_WORKSPACE_DRAFT,
+  type PinnableAccount,
+  pinAccountRpc,
+  pinDraftAccountRpc,
+} from "../shared/contracts";
 import {
   asDomElement,
   createDomPortal,
   createOverlayContainer,
+  createModelRowSlot,
   createToolbarSlot,
   type DomElement,
+  findDraftComposers,
   hideEnclosingPill,
   menuPosition,
   onDismiss,
@@ -22,7 +31,8 @@ const PILL_ID = "omp-account";
 const PINS_POLL_INTERVAL_MS = 60_000;
 // shortcut: only the first 200 agents get a control at startup; later ones arrive as updates
 const AGENT_PAGE_LIMIT = 200;
-// The control row re-renders with layout changes; a lost slot is rebuilt on the next check
+// The control row re-renders with layout changes; a lost slot is rebuilt on the next check. Drafts
+// are found, and their model re-read, on the same beat.
 const SLOT_CHECK_INTERVAL_MS = 1_000;
 const AUTO_LABEL = "Auto";
 // Mirrors the app's AgentControlTrigger toolbar style (composer/agent-controls)
@@ -47,6 +57,8 @@ interface PillState {
   accounts: readonly PinnableAccount[];
   /** Agent id → provider → account key, for switches made through the control */
   pins: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Draft scope (workspace id or NEW_WORKSPACE_DRAFT) → account key its next agent starts on */
+  drafts: Readonly<Record<string, string>>;
   /** Live, unarchived omp agents that belong to a workspace */
   agents: ReadonlyMap<string, AgentView>;
 }
@@ -61,26 +73,55 @@ interface AgentSnapshotLike {
   archivedAt?: string | null;
 }
 
-/** The provider's accounts and the one the agent was switched to, for the agent's current model */
-function agentChoices(state: PillState, agentId: string, agent: AgentView | undefined) {
-  const provider = modelProvider(agent?.model ?? null);
+/** What a control switches: a live agent, or the agent a draft composer will create */
+type ControlTarget = { kind: "agent"; agentId: string } | { kind: "draft"; scope: string; modelId: string | null };
+
+/** A draft composer's control and the toolbar slot it renders into */
+interface DraftControl {
+  key: string;
+  toolbar: ToolbarSlot;
+  target: Extract<ControlTarget, { kind: "draft" }>;
+}
+
+/** The target's model provider, its accounts, the one chosen, and whether switching must wait */
+function targetChoices(state: PillState, target: ControlTarget) {
+  const agent = target.kind === "agent" ? state.agents.get(target.agentId) : undefined;
+  const provider = modelProvider(target.kind === "agent" ? (agent?.model ?? null) : target.modelId);
   const choices = provider === null ? [] : state.accounts.filter((account) => account.provider === provider);
-  const pinnedKey = provider === null ? undefined : state.pins[agentId]?.[provider];
-  return { provider, choices, pinned: choices.find((account) => account.key === pinnedKey) ?? null };
+  const pinnedKey =
+    provider === null
+      ? undefined
+      : target.kind === "agent"
+        ? state.pins[target.agentId]?.[provider]
+        : state.drafts[target.scope];
+  return {
+    provider,
+    choices,
+    pinned: choices.find((account) => account.key === pinnedKey) ?? null,
+    // omp cannot pin mid-turn; an unknown agent cannot be pinned at all
+    busy: target.kind === "agent" && (agent?.running ?? true),
+  };
 }
 
 /**
- * Adds an account control to every omp agent's composer toolbar, after the model, thinking, and
- * mode controls. It shows only while the agent's model provider has two or more stored omp OAuth
- * accounts, and switches with omp's `/session pin`.
+ * Adds an account control to the composer toolbar of every omp agent, after the model, thinking,
+ * and mode controls, and to every draft composer (a new thread or workspace before its first
+ * message) set to omp. It shows only while the model's provider has two or more stored omp OAuth
+ * accounts. An agent switches with omp's `/session pin`; a draft's choice is handed to the agent
+ * Paseo creates from it, which starts on that account.
  *
  * The SDK has no toolbar slot, so each agent gets a hidden composer pill whose icon mounts in that
- * agent's composer; the icon then portals the control into the toolbar row (web only).
+ * agent's composer; the icon then portals the control into the toolbar row (web only). Drafts get
+ * no pills, so the returned DraftAccountControls, mounted anywhere that stays on screen, finds draft
+ * composers on the page and portals their controls the same way.
  */
-export function startAccountPills(client: PluginClientContext): () => void {
+export function startAccountPills(client: PluginClientContext): {
+  DraftAccountControls: ComponentType<{ theme: PluginTheme }>;
+  stop(): void;
+} {
   const pills = new Map<string, { registration: PluginButtonRegistration; visible: boolean }>();
   const listeners = new Set<() => void>();
-  let state: PillState = { accounts: [], pins: {}, agents: new Map() };
+  let state: PillState = { accounts: [], pins: {}, drafts: {}, agents: new Map() };
   let stopped = false;
   let releaseSubscription: (() => Promise<void>) | null = null;
 
@@ -99,7 +140,7 @@ export function startAccountPills(client: PluginClientContext): () => void {
       pills.delete(agentId);
     }
     for (const [agentId, agent] of state.agents) {
-      const visible = agentChoices(state, agentId, agent).choices.length > 1;
+      const visible = targetChoices(state, { kind: "agent", agentId }).choices.length > 1;
       const pill = pills.get(agentId);
       if (!pill) {
         const registration = client.addComposerPill({
@@ -175,7 +216,11 @@ export function startAccountPills(client: PluginClientContext): () => void {
         <View ref={anchorRef} style={{ width: 0, height: 0 }} />
         {toolbar && props.context === "agent"
           ? createDomPortal(
-              <AccountControl theme={props.theme} agentId={props.agentId} metrics={toolbar.metrics} />,
+              <AccountControl
+                theme={props.theme}
+                target={{ kind: "agent", agentId: props.agentId }}
+                metrics={toolbar.metrics}
+              />,
               toolbar.slot,
               PILL_ID,
             )
@@ -184,21 +229,89 @@ export function startAccountPills(client: PluginClientContext): () => void {
     );
   }
 
+  /** Puts a control in each draft composer set to omp whose model has two or more accounts */
+  function DraftAccountControls({ theme }: { theme: PluginTheme }) {
+    const [controls, setControls] = useState<readonly DraftControl[]>([]);
+
+    useEffect(() => {
+      // Keyed by the draft's model selector element, which lives as long as its control row
+      const slots = new Map<DomElement, { key: string; toolbar: ToolbarSlot }>();
+      let nextKey = 0;
+      let shown: readonly DraftControl[] = [];
+      const scan = () => {
+        const found: DraftControl[] = [];
+        const seen = new Set<DomElement>();
+        for (const draft of findDraftComposers()) {
+          const target = {
+            kind: "draft" as const,
+            scope: draft.workspaceId ?? NEW_WORKSPACE_DRAFT,
+            modelId: draft.modelId,
+          };
+          if (draft.provider !== "omp" || targetChoices(state, target).choices.length < 2) continue;
+          let entry = slots.get(draft.model);
+          if (!entry?.toolbar.slot.isConnected) {
+            entry?.toolbar.slot.remove();
+            const toolbar = createModelRowSlot(draft.model);
+            if (!toolbar) continue;
+            entry = { key: `${PILL_ID}-draft-${nextKey++}`, toolbar };
+            slots.set(draft.model, entry);
+          }
+          seen.add(draft.model);
+          found.push({ key: entry.key, toolbar: entry.toolbar, target });
+        }
+        for (const [model, entry] of slots) {
+          if (seen.has(model)) continue;
+          entry.toolbar.slot.remove();
+          slots.delete(model);
+        }
+        const changed =
+          found.length !== shown.length ||
+          found.some(({ key, target }, index) => {
+            const previous = shown[index]!;
+            return (
+              key !== previous.key || target.scope !== previous.target.scope || target.modelId !== previous.target.modelId
+            );
+          });
+        if (!changed) return;
+        shown = found;
+        setControls(found);
+      };
+      scan();
+      const timer = setInterval(scan, SLOT_CHECK_INTERVAL_MS);
+      return () => {
+        clearInterval(timer);
+        for (const entry of slots.values()) entry.toolbar.slot.remove();
+      };
+    }, []);
+
+    return (
+      <>
+        {controls.map(({ key, toolbar, target }) =>
+          createDomPortal(
+            <AccountControl theme={theme} target={target} metrics={toolbar.metrics} />,
+            toolbar.slot,
+            key,
+          ),
+        )}
+      </>
+    );
+  }
+
   /** The toolbar trigger, styled like the app's model, thinking, and mode controls */
   function AccountControl({
     theme,
-    agentId,
+    target,
     metrics,
   }: {
     theme: PluginTheme;
-    agentId: string;
+    target: ControlTarget;
     metrics: ToolbarMetrics | null;
   }) {
     const current = useSyncExternalStore(subscribe, getState);
     const [open, setOpen] = useState(false);
     const [hovered, setHovered] = useState(false);
     const triggerRef = useRef<View | null>(null);
-    const { pinned } = agentChoices(current, agentId, current.agents.get(agentId));
+    const { pinned } = targetChoices(current, target);
     const label = pinned?.label ?? AUTO_LABEL;
     const textStyle: TextStyle = {
       color: metrics?.color ?? theme.colors.foregroundMuted,
@@ -248,7 +361,7 @@ export function startAccountPills(client: PluginClientContext): () => void {
         {open ? (
           <AccountMenu
             theme={theme}
-            agentId={agentId}
+            target={target}
             anchor={asDomElement(triggerRef.current)}
             onClose={() => setOpen(false)}
           />
@@ -260,12 +373,12 @@ export function startAccountPills(client: PluginClientContext): () => void {
   /** Floating account list above the trigger, like the app's combobox menus */
   function AccountMenu({
     theme,
-    agentId,
+    target,
     anchor,
     onClose,
   }: {
     theme: PluginTheme;
-    agentId: string;
+    target: ControlTarget;
     anchor: DomElement | null;
     onClose(): void;
   }) {
@@ -273,10 +386,7 @@ export function startAccountPills(client: PluginClientContext): () => void {
     const toast = useToast();
     const [pendingKey, setPendingKey] = useState<string | null>(null);
     const [overlay, setOverlay] = useState<DomElement | null>(null);
-    const agent = current.agents.get(agentId);
-    const { provider, choices, pinned } = agentChoices(current, agentId, agent);
-    // omp cannot pin mid-turn; an unknown agent cannot be pinned at all
-    const busy = agent?.running ?? true;
+    const { provider, choices, pinned, busy } = targetChoices(current, target);
 
     useEffect(() => {
       if (!anchor) return;
@@ -295,13 +405,22 @@ export function startAccountPills(client: PluginClientContext): () => void {
       // The menu opens once per mount; a new onClose each render must not reopen it
     }, [anchor]);
 
-    const choose = async (account: PinnableAccount) => {
+    /** Switches the agent through omp, or sets (null: clears) the draft's choice */
+    const choose = async (account: PinnableAccount | null) => {
       if (provider === null) return;
-      setPendingKey(account.key);
+      setPendingKey(account?.key ?? AUTO_LABEL);
       try {
-        const { message } = await client.rpc(pinAccountRpc, { agentId, accountKey: account.key });
-        publish({ pins: { ...state.pins, [agentId]: { ...state.pins[agentId], [provider]: account.key } } });
-        toast.show(message, { variant: "success" });
+        if (target.kind === "agent") {
+          if (!account) return;
+          const { agentId } = target;
+          const { message } = await client.rpc(pinAccountRpc, { agentId, accountKey: account.key });
+          publish({ pins: { ...state.pins, [agentId]: { ...state.pins[agentId], [provider]: account.key } } });
+          toast.show(message, { variant: "success" });
+        } else {
+          await client.rpc(pinDraftAccountRpc, { scope: target.scope, accountKey: account?.key ?? null });
+          const { [target.scope]: _previous, ...drafts } = state.drafts;
+          publish({ drafts: account ? { ...drafts, [target.scope]: account.key } : drafts });
+        }
         onClose();
         void refreshPins();
       } catch (reason) {
@@ -311,6 +430,13 @@ export function startAccountPills(client: PluginClientContext): () => void {
     };
 
     if (!overlay) return null;
+    const rows: { key: string; label: string; account: PinnableAccount | null }[] = choices.map((account) => ({
+      key: account.key,
+      label: account.label,
+      account,
+    }));
+    // A draft's agent does not exist yet, so its choice can still go back to omp's own
+    if (target.kind === "draft") rows.unshift({ key: AUTO_LABEL, label: AUTO_LABEL, account: null });
     const menu: ReactNode = (
       <View
         style={{
@@ -329,16 +455,18 @@ export function startAccountPills(client: PluginClientContext): () => void {
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, paddingHorizontal: 10, paddingVertical: 6 }}>
           {busy
             ? "Switch accounts once the agent's turn finishes"
-            : pinned
-              ? `${provider} account for this agent`
-              : `omp picks the ${provider} account until you choose one`}
+            : target.kind === "draft"
+              ? `${provider} account the new agent starts on`
+              : pinned
+                ? `${provider} account for this agent`
+                : `omp picks the ${provider} account until you choose one`}
         </Text>
-        {choices.map((account) => {
-          const selected = account.key === pinned?.key;
+        {rows.map(({ key, label, account }) => {
+          const selected = account?.key === pinned?.key;
           const disabled = busy || pendingKey !== null || selected;
           return (
             <Pressable
-              key={account.key}
+              key={key}
               accessibilityRole="button"
               accessibilityState={{ disabled, selected }}
               disabled={disabled}
@@ -361,7 +489,7 @@ export function startAccountPills(client: PluginClientContext): () => void {
                 numberOfLines={1}
                 style={{ color: theme.colors.foreground, fontWeight: selected ? "600" : "400", flexShrink: 1 }}
               >
-                {pendingKey === account.key ? `Switching to ${account.label}…` : account.label}
+                {pendingKey === key && target.kind === "agent" ? `Switching to ${label}…` : label}
               </Text>
             </Pressable>
           );
@@ -392,7 +520,10 @@ export function startAccountPills(client: PluginClientContext): () => void {
           const agents = new Map(state.agents);
           if (update.kind === "remove") agents.delete(update.agentId);
           else upsertAgent(agents, update.agent);
+          const created = update.kind !== "remove" && !state.agents.has(update.agent.id) && agents.has(update.agent.id);
           publish({ agents });
+          // A new agent may have used its draft's choice: the server moved it to the agent's pins
+          if (created) void refreshPins();
         },
       });
     })
@@ -403,11 +534,14 @@ export function startAccountPills(client: PluginClientContext): () => void {
   void refreshPins();
   const poll = setInterval(() => void refreshPins(), PINS_POLL_INTERVAL_MS);
 
-  return () => {
-    stopped = true;
-    clearInterval(poll);
-    void releaseSubscription?.();
-    for (const pill of pills.values()) pill.registration.remove();
-    pills.clear();
+  return {
+    DraftAccountControls,
+    stop: () => {
+      stopped = true;
+      clearInterval(poll);
+      void releaseSubscription?.();
+      for (const pill of pills.values()) pill.registration.remove();
+      pills.clear();
+    },
   };
 }
